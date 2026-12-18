@@ -2,14 +2,20 @@
 # uKids Kids Availability Form
 #
 # Window:  Monday 05:00 SAST  →  Sunday 23:00 SAST
-# Target:  Sunday of that same week
+# Target:  the services of that same week (normally Sunday Morning + Evening)
+#
+# Special weeks (e.g. Christmas) are configured in SPECIAL_WEEKS below: one
+# submission then covers every service listed for that week.
 #
 # Sheet tabs managed automatically:
-#   "uKids Kids SB"  — master child list (Family Code | Name & Surname | Age)
+#   "uKids Kids SB"  — master child list
+#                      (Family Code | Name & Surname | Age | Birth Year | Birth Year Recorded)
 #   "Master Log"     — every submission ever appended (never modified)
-#   "22 Jun 2026"    — auto-created after window closes; latest submission per child, flattened
+#   "27 Dec 2026"    — auto-created after window closes; latest submission per child, flattened
 #
-# Service columns are always fixed: Morning | Evening  (no ServiceDates sheet needed)
+# Birth year: asked once per child. If "Birth Year" is empty for a child, the
+# availability form asks for it before that family can submit. Once saved it is
+# never asked again (clear the cell in the sheet to ask again).
 
 import re
 import time
@@ -30,12 +36,19 @@ except ImportError:
 try:
     import gspread
     from gspread.exceptions import APIError, WorksheetNotFound
+    from gspread.utils import rowcol_to_a1
 except ImportError:
     gspread = None
     class APIError(Exception):
         pass
     class WorksheetNotFound(Exception):
         pass
+    def rowcol_to_a1(row, col):
+        letters = ""
+        while col:
+            col, rem = divmod(col - 1, 26)
+            letters = chr(65 + rem) + letters
+        return f"{letters}{row}"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -45,7 +58,31 @@ TZ_NAME   = "Africa/Johannesburg"
 TAB_SB        = "uKids Kids SB"
 TAB_FINAL     = "Final Schedule"
 MAX_KIDS      = 5
-SERVICE_LABELS = ["Morning", "Evening"]
+
+# Columns kept on the child list. New columns are added to the right of the
+# existing ones automatically; nothing already in the sheet is moved.
+SB_COLS = ["Family Code", "Name & Surname", "Age", "Birth Year", "Birth Year Recorded"]
+
+# Earliest birth year offered in the dropdowns.
+MIN_BIRTH_YEAR = 2000
+
+# ── Services ────────────────────────────────────────────────
+# "key"   = column name in the Master Log and value in the weekly "Service" column
+# "label" = what parents see on the form
+# "date"  = actual day of the service (YYYY-MM-DD); None means the Sunday
+DEFAULT_SERVICES = [
+    {"key": "Morning", "label": "Morning", "date": None},
+    {"key": "Evening", "label": "Evening", "date": None},
+]
+
+# Weeks with extra / different services, keyed by that week's Sunday.
+SPECIAL_WEEKS = {
+    "2026-12-27": [
+        {"key": "Christmas Morning", "label": "Christmas morning", "date": "2026-12-25"},
+        {"key": "Morning",           "label": "Sunday morning",    "date": None},
+        {"key": "Evening",           "label": "Sunday evening",    "date": None},
+    ],
+}
 
 TEAL   = "#5BC4C0"
 ORANGE = "#E8724A"
@@ -64,6 +101,28 @@ def weekly_tab_name(service_date_str: str) -> str:
         return f"{dt.day} {dt.strftime('%b %Y')}"
     except Exception:
         return service_date_str
+
+
+def short_day(date_str: str) -> str:
+    """'2026-12-25'  ->  'Fri 25 Dec'"""
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        return f"{dt.strftime('%a')} {dt.day} {dt.strftime('%b')}"
+    except Exception:
+        return date_str
+
+
+def services_for_week(service_date_str: str) -> list:
+    """Services for the week whose Sunday is service_date_str, with real dates filled in."""
+    base = SPECIAL_WEEKS.get(service_date_str, DEFAULT_SERVICES)
+    out = []
+    for s in base:
+        out.append({
+            "key":   s["key"],
+            "label": s["label"],
+            "date":  s.get("date") or service_date_str,
+        })
+    return out
 
 
 # ─────────────────────────────────────────────────────────────
@@ -154,6 +213,7 @@ st.markdown(f"""
   }}
   .kid-name {{ font-size:1.05rem; font-weight:800; color:var(--purple); }}
   .kid-age  {{ font-size:0.82rem; color:var(--muted); margin-bottom:8px; }}
+  .kid-age-missing {{ font-size:0.82rem; font-weight:800; color:var(--orange) !important; margin-bottom:8px; }}
 
   .child-block {{
     background:#FFF8F0; border:1.5px solid #FCDAB8;
@@ -301,10 +361,12 @@ def ws_get_values_and_df(ws):
 
 
 def ws_ensure_header(ws, desired_header: list) -> list:
+    """Make sure every desired column exists. Returns the sheet's actual header
+    (existing columns keep their position; missing ones are added on the right)."""
     header = gs_retry(ws.row_values, 1)
     if not header:
         gs_retry(ws.update, "1:1", [desired_header])
-        return desired_header
+        return list(desired_header)
     missing = [c for c in desired_header if c not in header]
     if missing:
         header = header + missing
@@ -312,22 +374,33 @@ def ws_ensure_header(ws, desired_header: list) -> list:
     return header
 
 
+def header_col_index(header: list) -> dict:
+    """Column name -> 1-based column number (first occurrence wins)."""
+    out = {}
+    for i, h in enumerate(header):
+        h = str(h).strip()
+        if h and h not in out:
+            out[h] = i + 1
+    return out
 
 
 # ─────────────────────────────────────────────────────────────
 # Sheet writing — Master Log + auto weekly summary
 # ─────────────────────────────────────────────────────────────
 TAB_MASTER = "Master Log"
-BASE_COLS  = ["timestamp", "Service date", "Family Code", "Name", "Age"]
-FLAT_COLS  = ["timestamp", "Service date", "Service", "Name", "Age"]
+BASE_COLS  = ["timestamp", "Service date", "Family Code", "Name", "Age", "Birth Year"]
+# Existing columns stay first, in the same order; new ones are on the right.
+FLAT_COLS  = ["timestamp", "Service date", "Service", "Name", "Age", "Birth Year", "Service day"]
 
 
-def append_to_master_log(rows_to_write: list, service_labels: list):
+def append_to_master_log(rows_to_write: list, service_keys: list):
     sh             = get_spreadsheet()
-    desired_header = BASE_COLS + service_labels
+    desired_header = BASE_COLS + service_keys
     ws             = ensure_worksheet(sh, TAB_MASTER, rows=20000, cols=len(desired_header) + 5)
-    ws_ensure_header(ws, desired_header)
-    rows_as_lists  = [[r.get(c, "") for c in desired_header] for r in rows_to_write]
+    header         = ws_ensure_header(ws, desired_header)
+    # Write values in the order of the sheet's real header, so new columns
+    # added on the right never shift values into the wrong column.
+    rows_as_lists  = [[r.get(c, "") for c in header] for r in rows_to_write]
     gs_retry(ws.append_rows, rows_as_lists)
 
 
@@ -345,7 +418,7 @@ def build_weekly_summary(service_date_str: str):
     if week_df.empty:
         return
 
-    service_labels = [c for c in week_df.columns if c not in BASE_COLS]
+    services = [s for s in services_for_week(service_date_str) if s["key"] in week_df.columns]
 
     if "timestamp" in week_df.columns:
         week_df = week_df.sort_values("timestamp")
@@ -353,14 +426,21 @@ def build_weekly_summary(service_date_str: str):
 
     rows_out = []
     for _, row in week_df.iterrows():
-        for svc in service_labels:
-            if str(row.get(svc, "")).strip().lower() == "yes":
+        birth_year = parse_birth_year(row.get("Birth Year", ""))
+        for svc in services:
+            if str(row.get(svc["key"], "")).strip().lower() == "yes":
+                if birth_year:
+                    age = str(int(svc["date"][:4]) - birth_year)
+                else:
+                    age = row.get("Age", "")
                 rows_out.append([
                     row.get("timestamp", ""),
                     row.get("Service date", ""),
-                    svc,
+                    svc["key"],
                     row.get("Name", ""),
-                    row.get("Age", ""),
+                    age,
+                    str(birth_year) if birth_year else "",
+                    short_day(svc["date"]),
                 ])
 
     ws_week = ensure_worksheet(sh, tab_name, rows=2000, cols=10)
@@ -395,9 +475,11 @@ def _raw_fetch_sb() -> pd.DataFrame:
     _, _, df = ws_get_values_and_df(ws)
     if df.empty:
         return df
-    for col in ["Family Code", "Name & Surname", "Age"]:
+    for col in SB_COLS:
         if col in df.columns:
             df[col] = df[col].astype(str).str.strip()
+        else:
+            df[col] = ""
     return df
 
 
@@ -415,7 +497,7 @@ def load_all_data(force: bool = False):
         st.session_state["data_loaded"] = True
         return True, ""
 
-    miss = {"Family Code", "Name & Surname", "Age"} - set(sb.columns)
+    miss = {"Family Code", "Name & Surname"} - set(sb.columns)
     if miss:
         return False, f"Sheet '{TAB_SB}' missing columns: {', '.join(sorted(miss))}"
 
@@ -443,6 +525,20 @@ def get_window():
     service_date_str  = sunday_dt.strftime("%Y-%m-%d")
     is_open           = opening_dt <= now < deadline_dt
     return is_open, service_date_str, opening_dt, deadline_dt, now
+
+
+def get_closed_info(now: datetime, opening_dt: datetime, deadline_dt: datetime):
+    """While the form is closed: (Sunday of the week that just closed, next opening, next deadline)."""
+    if now < opening_dt:
+        # Monday 00:00–05:00: last week's window closed last night; this week's opens today.
+        last_closed_sunday = opening_dt - timedelta(days=1)
+        next_open          = opening_dt
+    else:
+        # Sunday 23:00–24:00: this week's window just closed; next opens tomorrow.
+        last_closed_sunday = deadline_dt
+        next_open          = opening_dt + timedelta(days=7)
+    next_deadline = (next_open + timedelta(days=6)).replace(hour=23, minute=0, second=0, microsecond=0)
+    return last_closed_sunday.strftime("%Y-%m-%d"), next_open, next_deadline
 
 
 def format_time_remaining(delta_seconds: float) -> str:
@@ -475,31 +571,36 @@ def _current_year_sast() -> int:
     return get_now_sast().year
 
 
-def age_display(age_raw: str) -> str:
-    age_str = _clean_cell(age_raw)
-    if not age_str:
-        return ""
-    if "Born" in age_str or "Age" in age_str:
-        return age_str
-    try:
-        age_int = int(float(age_str))
-        return f"Age {age_int} (Born {_current_year_sast() - age_int})"
-    except Exception:
-        return age_str
+def parse_birth_year(v):
+    """Returns the birth year as an int if the cell holds a sensible year, else None."""
+    s = _clean_cell(v)
+    m = re.fullmatch(r"(\d{4})(\.0)?", s)
+    if not m:
+        return None
+    y = int(m.group(1))
+    if 1990 <= y <= _current_year_sast():
+        return y
+    return None
 
 
-def age_to_number(age_raw: str) -> str:
-    age_str = _clean_cell(age_raw)
-    if not age_str:
+def birth_year_options() -> list:
+    """Dropdown choices, newest first, with an empty 'not chosen yet' option at the top."""
+    return [None] + list(range(_current_year_sast(), MIN_BIRTH_YEAR - 1, -1))
+
+
+def birth_year_label(y) -> str:
+    return "Select year born" if y is None else str(y)
+
+
+def birth_year_display(birth_year) -> str:
+    if not birth_year:
         return ""
-    if age_str.isdigit():
-        return age_str
-    m = re.search(r"\d+", age_str)
-    return m.group() if m else age_str
+    year = _current_year_sast()
+    return f"Born {birth_year} (turns {year - birth_year} in {year})"
 
 
 # ─────────────────────────────────────────────────────────────
-# Registration helpers
+# Child list writes — registration + birth years
 # ─────────────────────────────────────────────────────────────
 def is_duplicate_name(name: str, df: pd.DataFrame) -> bool:
     if df.empty or "Name & Surname" not in df.columns:
@@ -525,15 +626,18 @@ def get_family_code_for_sibling(sibling_name: str, df: pd.DataFrame) -> str:
 
 
 def register_children_batch(children: list, family_code: str):
-    sh = get_spreadsheet()
-    ws = ensure_worksheet(sh, TAB_SB, rows=4000, cols=20)
-    ws_ensure_header(ws, ["Family Code", "Name & Surname", "Age"])
+    sh     = get_spreadsheet()
+    ws     = ensure_worksheet(sh, TAB_SB, rows=4000, cols=20)
+    header = ws_ensure_header(ws, SB_COLS)
 
     _, _, latest_df = ws_get_values_and_df(ws)
     if latest_df.empty or "Name & Surname" not in latest_df.columns:
         existing_names = set()
     else:
         existing_names = set(latest_df["Name & Surname"].str.strip().str.lower().tolist())
+
+    today     = get_now_sast().strftime("%Y-%m-%d")
+    this_year = _current_year_sast()
 
     rows_to_add, skipped = [], []
     for child in children:
@@ -542,15 +646,56 @@ def register_children_batch(children: list, family_code: str):
             continue
         if name_clean.lower() in existing_names:
             skipped.append(name_clean)
-        else:
-            rows_to_add.append([family_code, name_clean, child["age"]])
-            existing_names.add(name_clean.lower())
+            continue
+        by = int(child["birth_year"])
+        row_map = {
+            "Family Code":         family_code,
+            "Name & Surname":      name_clean,
+            "Age":                 str(this_year - by),
+            "Birth Year":          str(by),
+            "Birth Year Recorded": today,
+        }
+        rows_to_add.append([row_map.get(h, "") for h in header])
+        existing_names.add(name_clean.lower())
 
     if rows_to_add:
         gs_retry(ws.append_rows, rows_to_add)
 
     st.session_state["data_loaded"] = False
     return len(rows_to_add), skipped
+
+
+def save_birth_years(updates: dict):
+    """updates: {child name: birth year}. Writes Birth Year, Birth Year Recorded
+    and a refreshed Age onto each child's row in the child list."""
+    if not updates:
+        return
+    sh     = get_spreadsheet()
+    ws     = ensure_worksheet(sh, TAB_SB, rows=4000, cols=20)
+    header = ws_ensure_header(ws, SB_COLS)
+    col    = header_col_index(header)
+    values = gs_retry(ws.get_all_values)
+
+    wanted    = {str(n).strip().lower(): int(y) for n, y in updates.items()}
+    today     = get_now_sast().strftime("%Y-%m-%d")
+    this_year = _current_year_sast()
+    name_i    = col["Name & Surname"] - 1
+
+    data = []
+    for r, row in enumerate(values[1:], start=2):
+        name = row[name_i].strip().lower() if len(row) > name_i else ""
+        if name in wanted:
+            by = wanted[name]
+            for col_name, val in (
+                ("Birth Year", str(by)),
+                ("Birth Year Recorded", today),
+                ("Age", str(this_year - by)),
+            ):
+                data.append({"range": rowcol_to_a1(r, col[col_name]), "values": [[val]]})
+
+    if data:
+        gs_retry(ws.batch_update, data)
+    st.session_state["data_loaded"] = False
 
 
 # ═════════════════════════════════════════════════════════════
@@ -573,9 +718,27 @@ is_open, service_date_key, opening_dt, deadline_dt, now_sast = get_window()
 remaining_seconds = (deadline_dt - now_sast).total_seconds() if is_open else 0
 
 if is_open:
+    week_services = services_for_week(service_date_key)
+    service_keys  = [s["key"] for s in week_services]
+    is_special    = service_date_key in SPECIAL_WEEKS
+
+    if is_special:
+        services_html = "<br>".join(
+            f"&bull; <strong>{s['label']}</strong> ({short_day(s['date'])})" for s in week_services
+        )
+        what_line = (
+            f"Submitting availability for the week of <strong>{weekly_tab_name(service_date_key)}</strong> "
+            f"&mdash; one submission covers all of these:<br>{services_html}<br>"
+        )
+    else:
+        what_line = (
+            f"Submitting availability for <strong>{weekly_tab_name(service_date_key)}</strong> "
+            f"(Sunday service)<br>"
+        )
+
     st.markdown(f"""
 <div class="info-banner">
-  Submitting availability for <strong>{weekly_tab_name(service_date_key)}</strong> (Sunday service)<br>
+  {what_line}
   Form open from <strong>{opening_dt.strftime('%A %d %b, %H:%M')}</strong>
   until <strong>{deadline_dt.strftime('%A %d %b, %H:%M')}</strong> SAST<br>
   Time remaining: <strong>{format_time_remaining(remaining_seconds)}</strong>
@@ -585,9 +748,6 @@ if is_open:
 
     if st.button("Refresh timer"):
         st.rerun()
-
-
-    date_labels = SERVICE_LABELS
 
     child_names = sorted({
         n for n in sb_df["Name & Surname"].tolist()
@@ -603,9 +763,13 @@ if is_open:
         out  = []
         for idx, row in rows.reset_index(drop=True).iterrows():
             kid_name = _clean_cell(row.get("Name & Surname", ""))
-            age_val  = _clean_cell(row.get("Age", ""))
             if kid_name:
-                out.append({"slot": idx + 1, "name": kid_name, "age": age_val})
+                out.append({
+                    "slot":       idx + 1,
+                    "name":       kid_name,
+                    "age":        _clean_cell(row.get("Age", "")),
+                    "birth_year": parse_birth_year(row.get("Birth Year", "")),
+                })
         return out
 
     if not child_names:
@@ -646,28 +810,52 @@ if is_open:
 </div>
 """, unsafe_allow_html=True)
 
+                    if any(not k["birth_year"] for k in kids_info):
+                        st.info(
+                            "We're now recording the year each child was born. "
+                            "Please choose it below for any child that asks — "
+                            "you only need to do this once."
+                        )
+
                     kids_selected_map: dict = {}
+                    new_birth_years: dict   = {}   # name -> year chosen in this form (or None)
 
                     for k in kids_info:
                         slot   = k["slot"]
                         k_name = k["name"]
-                        k_age  = age_display(k["age"])
+
+                        if k["birth_year"]:
+                            age_html = f'<div class="kid-age">{birth_year_display(k["birth_year"])}</div>'
+                        else:
+                            age_html = '<div class="kid-age-missing">Year born needed (only asked once)</div>'
 
                         st.markdown(f"""
 <div class="kid-block">
   <div class="kid-name">{k_name}</div>
-  <div class="kid-age">{k_age}</div>
+  {age_html}
 </div>
 """, unsafe_allow_html=True)
+
+                        if not k["birth_year"]:
+                            new_birth_years[k_name] = st.selectbox(
+                                f"Year {k_name} was born",
+                                options=birth_year_options(),
+                                format_func=birth_year_label,
+                                index=0,
+                                key=f"by_{family_code}_{slot}",
+                            )
+
                         st.caption("Which services can this child attend?")
 
-                        sunday_display = weekly_tab_name(service_date_key)
-                        selected_labels = []
-                        for svc in date_labels:
-                            display_label = f"{svc} — {sunday_display}"
-                            if st.checkbox(display_label, key=f"svc_{slot}_{service_date_key}_{svc}"):
-                                selected_labels.append(svc)
-                        kids_selected_map[slot] = set(selected_labels)
+                        selected_keys = []
+                        for svc in week_services:
+                            if is_special:
+                                display_label = f"{svc['label']} — {short_day(svc['date'])}"
+                            else:
+                                display_label = f"{svc['label']} — {weekly_tab_name(svc['date'])}"
+                            if st.checkbox(display_label, key=f"svc_{slot}_{service_date_key}_{svc['key']}"):
+                                selected_keys.append(svc["key"])
+                        kids_selected_map[slot] = set(selected_keys)
                         st.divider()
 
                     st.markdown("**Review**")
@@ -675,35 +863,47 @@ if is_open:
                         count = len(kids_selected_map.get(k["slot"], set()))
                         st.write(f"**{k['name']}** — {count} service{'s' if count != 1 else ''} selected")
 
+                    missing_years = [n for n, y in new_birth_years.items() if y is None]
+                    if missing_years:
+                        st.warning(
+                            "Please choose the year born for: **"
+                            + ", ".join(missing_years)
+                            + "** before submitting."
+                        )
+
                     st.markdown('<div class="sticky-submit">', unsafe_allow_html=True)
-                    submitted = st.button("Submit availability")
+                    submitted = st.button("Submit availability", disabled=bool(missing_years))
                     st.markdown("</div>", unsafe_allow_html=True)
 
-                    if submitted:
+                    if submitted and not missing_years:
                         is_still_open, _, _, _, _ = get_window()
                         if not is_still_open:
                             st.error("The form has just closed. Submissions are no longer accepted.")
                         else:
                             now_sast_ts   = get_now_sast()
                             now_iso       = now_sast_ts.strftime("%Y-%m-%dT%H:%M:%S") + "+02:00"
+                            service_year  = int(service_date_key[:4])
                             rows_to_write = []
 
                             for k in kids_info:
-                                slot    = k["slot"]
+                                slot = k["slot"]
+                                by   = k["birth_year"] or new_birth_years.get(k["name"])
                                 row_map = {
                                     "timestamp":    now_iso,
                                     "Service date": service_date_key,
                                     "Family Code":  family_code,
                                     "Name":         k["name"],
-                                    "Age":          age_to_number(k["age"]),
+                                    "Age":          str(service_year - int(by)) if by else k["age"],
+                                    "Birth Year":   str(by) if by else "",
                                 }
-                                for svc in date_labels:
-                                    row_map[svc] = "Yes" if svc in kids_selected_map.get(slot, set()) else "No"
+                                for key in service_keys:
+                                    row_map[key] = "Yes" if key in kids_selected_map.get(slot, set()) else "No"
                                 rows_to_write.append(row_map)
 
                             try:
                                 with st.spinner("Saving..."):
-                                    append_to_master_log(rows_to_write, date_labels)
+                                    save_birth_years({n: y for n, y in new_birth_years.items() if y})
+                                    append_to_master_log(rows_to_write, service_keys)
                                 n = len(rows_to_write)
                                 st.success(
                                     f"Submitted. Availability saved for "
@@ -714,22 +914,18 @@ if is_open:
                                 st.error(f"Failed to save: {e}")
 
 else:
-    now  = get_now_sast()
-    wday = now.weekday()
-    days_to_next_monday = (7 - wday) % 7 or 7
-    next_monday   = (now + timedelta(days=days_to_next_monday)).replace(hour=5, minute=0, second=0, microsecond=0)
-    next_sunday   = next_monday + timedelta(days=6)
-    next_deadline = next_sunday.replace(hour=23, minute=0, second=0, microsecond=0)
+    last_closed_date, next_open, next_deadline = get_closed_info(now_sast, opening_dt, deadline_dt)
+    next_sunday = next_deadline
 
     try:
-        maybe_build_weekly_summary(service_date_key)
+        maybe_build_weekly_summary(last_closed_date)
     except Exception:
         pass
 
     st.markdown(f"""
 <div class="closed-banner">
   <strong>The availability form is currently closed.</strong><br><br>
-  The next window opens <strong>{next_monday.strftime('%A %d %b at %H:%M')}</strong> SAST<br>
+  The next window opens <strong>{next_open.strftime('%A %d %b at %H:%M')}</strong> SAST<br>
   and closes <strong>{next_deadline.strftime('%A %d %b at %H:%M')}</strong> SAST<br>
   for the <strong>{next_sunday.strftime('%d %b %Y')}</strong> Sunday service.
 </div>
@@ -756,8 +952,6 @@ with st.expander("Open registration form", expanded=False):
         "Children already on the list will be skipped automatically."
     )
 
-    current_year = _current_year_sast()
-
     num_children = st.number_input(
         "How many children are you registering?",
         min_value=1, max_value=MAX_KIDS, value=1, step=1,
@@ -776,17 +970,17 @@ with st.expander("Open registration form", expanded=False):
             placeholder="e.g. Levi Van der Vyver",
             key=f"reg_child_name_{i}",
         )
-        c_birth = st.number_input(
-            "Birth year",
-            min_value=2000, max_value=current_year,
-            value=current_year - 8, step=1,
+        c_birth = st.selectbox(
+            "Year born",
+            options=birth_year_options(),
+            format_func=birth_year_label,
+            index=0,
             key=f"reg_child_birth_{i}",
         )
-        c_age = str(current_year - int(c_birth))
-        if c_name.strip():
-            st.caption(f"Will be stored as: **{age_display(c_age)}**")
+        if c_name.strip() and c_birth:
+            st.caption(f"Will be stored as: **{birth_year_display(c_birth)}**")
         st.markdown("</div>", unsafe_allow_html=True)
-        reg_children.append({"name": c_name.strip(), "age": c_age})
+        reg_children.append({"name": c_name.strip(), "birth_year": c_birth})
 
     st.markdown("---")
     st.markdown("**Is any sibling from your family already on the list?**")
@@ -826,14 +1020,18 @@ with st.expander("Open registration form", expanded=False):
         st.info(f"A new Family Code **{resolved_fam_code}** will be assigned to your family.")
 
     all_names_filled = all(c["name"] for c in reg_children)
+    all_years_filled = all(c["birth_year"] for c in reg_children)
     sibling_ok = (
         link_choice != "Yes — pick an existing sibling"
         or (chosen_sibling and resolved_fam_code)
     )
-    reg_ready = all_names_filled and sibling_ok and bool(resolved_fam_code)
+    reg_ready = all_names_filled and all_years_filled and sibling_ok and bool(resolved_fam_code)
+
+    if all_names_filled and not all_years_filled:
+        st.caption("Choose the year born for every child to continue.")
 
     if st.button("Register family", disabled=not reg_ready, key="btn_register"):
-        valid_children = [c for c in reg_children if c["name"]]
+        valid_children = [c for c in reg_children if c["name"] and c["birth_year"]]
         all_dupes = [c["name"] for c in valid_children if is_duplicate_name(c["name"], sb_df)]
         non_dupes = [c for c in valid_children if not is_duplicate_name(c["name"], sb_df)]
 
@@ -875,6 +1073,11 @@ with st.expander("Open registration form", expanded=False):
 # ═════════════════════════════════════════════════════════════
 # ADMIN — absolute bottom of the page, outside all other sections
 # ═════════════════════════════════════════════════════════════
+summary_date_key = (
+    service_date_key if is_open
+    else get_closed_info(now_sast, opening_dt, deadline_dt)[0]
+)
+
 st.markdown("---")
 st.caption(
     "Generate the weekly summary sheet from all responses received so far. "
@@ -882,10 +1085,10 @@ st.caption(
 )
 if st.button("Generate summary now", key="btn_generate_admin"):
     try:
-        with st.spinner(f"Building '{weekly_tab_name(service_date_key)}' from Master Log..."):
-            build_weekly_summary(service_date_key)
+        with st.spinner(f"Building '{weekly_tab_name(summary_date_key)}' from Master Log..."):
+            build_weekly_summary(summary_date_key)
         st.success(
-            f"Done — **'{weekly_tab_name(service_date_key)}'** has been updated "
+            f"Done — **'{weekly_tab_name(summary_date_key)}'** has been updated "
             "with the latest responses. You can run this again at any time."
         )
     except Exception as e:
