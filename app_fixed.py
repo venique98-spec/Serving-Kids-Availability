@@ -126,9 +126,63 @@ def services_for_week(service_date_str: str) -> list:
 
 
 # ─────────────────────────────────────────────────────────────
+# Time helpers
+# ─────────────────────────────────────────────────────────────
+def get_now_sast() -> datetime:
+    if ZoneInfo:
+        return datetime.now(ZoneInfo(TZ_NAME)).replace(tzinfo=None)
+    return datetime.utcnow() + timedelta(hours=2)
+
+
+def get_window():
+    now               = get_now_sast()
+    days_since_monday = now.weekday()
+    monday            = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_since_monday)
+    opening_dt        = monday.replace(hour=5,  minute=0, second=0, microsecond=0)
+    deadline_dt       = (monday + timedelta(days=6)).replace(hour=23, minute=0, second=0, microsecond=0)
+    sunday_dt         = monday + timedelta(days=6)
+    service_date_str  = sunday_dt.strftime("%Y-%m-%d")
+    is_open           = opening_dt <= now < deadline_dt
+    return is_open, service_date_str, opening_dt, deadline_dt, now
+
+
+def get_closed_info(now: datetime, opening_dt: datetime, deadline_dt: datetime):
+    """While the form is closed: (Sunday of the week that just closed, next opening, next deadline)."""
+    if now < opening_dt:
+        # Monday 00:00–05:00: last week's window closed last night; this week's opens today.
+        last_closed_sunday = opening_dt - timedelta(days=1)
+        next_open          = opening_dt
+    else:
+        # Sunday 23:00–24:00: this week's window just closed; next opens tomorrow.
+        last_closed_sunday = deadline_dt
+        next_open          = opening_dt + timedelta(days=7)
+    next_deadline = (next_open + timedelta(days=6)).replace(hour=23, minute=0, second=0, microsecond=0)
+    return last_closed_sunday.strftime("%Y-%m-%d"), next_open, next_deadline
+
+
+def format_time_remaining(delta_seconds: float) -> str:
+    secs = max(0, int(delta_seconds))
+    hrs  = secs // 3600
+    mins = (secs % 3600) // 60
+    return f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+
+
+# Weeks (keyed by Sunday) that get the Christmas look. Only while that week's
+# form is open — every other week uses the normal uKids colours.
+CHRISTMAS_THEME_WEEKS = {"2026-12-27"}
+
+_theme_open, _theme_week, _, _, _ = get_window()
+IS_CHRISTMAS = _theme_open and _theme_week in CHRISTMAS_THEME_WEEKS
+
+
+# ─────────────────────────────────────────────────────────────
 # Page config & CSS
 # ─────────────────────────────────────────────────────────────
-st.set_page_config(page_title="uKids Availability", layout="centered")
+st.set_page_config(
+    page_title="uKids Christmas Availability" if IS_CHRISTMAS else "uKids Availability",
+    page_icon="🎄" if IS_CHRISTMAS else None,
+    layout="centered",
+)
 
 st.markdown(f"""
 <style>
@@ -253,7 +307,115 @@ st.markdown(f"""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("""
+# ── Christmas look (only while a CHRISTMAS_THEME_WEEKS form is open) ──
+XMAS_RED   = "#C62828"
+XMAS_GREEN = "#1E7A4C"
+XMAS_GOLD  = "#E8B923"
+
+if IS_CHRISTMAS:
+    st.markdown(f"""
+<style>
+  :root {{
+    --teal:{XMAS_GREEN}; --orange:{XMAS_RED}; --purple:{XMAS_RED};
+    --yellow:{XMAS_GOLD}; --cream:#E6F2EA;
+  }}
+  /* frosty green page with falling-snow dots (replaces the beige) */
+  .stApp {{
+    background-color:#E6F2EA;
+    background-image:
+      radial-gradient(#FFFFFF 2px, transparent 2.4px),
+      radial-gradient(rgba(255,255,255,0.75) 1.2px, transparent 1.6px);
+    background-size:34px 34px, 22px 22px;
+    background-position:0 0, 11px 13px;
+  }}
+  /* Streamlit's own header bar matches the page */
+  header[data-testid="stHeader"] {{ background:#E6F2EA; }}
+
+  .ukids-hero {{
+    background:linear-gradient(135deg, #B71C1C 0%, {XMAS_RED} 55%, #D84343 100%);
+    padding-top:44px; border-bottom:6px solid {XMAS_GREEN};
+  }}
+  .ukids-hero::before {{ background:{XMAS_GOLD}; opacity:0.22; }}
+  .ukids-hero::after  {{ background:#FFFFFF;     opacity:0.12; }}
+
+  /* string of fairy lights across the top of the header */
+  .xmas-lights {{
+    position:absolute; top:0; left:0; right:0; z-index:3;
+    display:flex; justify-content:space-around; padding:0 10px;
+    border-top:2px solid rgba(0,0,0,0.25);
+  }}
+  .xmas-lights span {{
+    display:block; width:10px; height:14px; margin-top:4px;
+    border-radius:50% 50% 50% 50% / 60% 60% 40% 40%;
+    animation:xmas-twinkle 1.6s ease-in-out infinite alternate;
+  }}
+  .xmas-lights span:nth-child(4n+1) {{ background:#FFD54F; box-shadow:0 0 8px #FFD54F; }}
+  .xmas-lights span:nth-child(4n+2) {{ background:#69F0AE; box-shadow:0 0 8px #69F0AE; animation-delay:.4s; }}
+  .xmas-lights span:nth-child(4n+3) {{ background:#FFFFFF; box-shadow:0 0 8px #FFFFFF; animation-delay:.8s; }}
+  .xmas-lights span:nth-child(4n+4) {{ background:#40C4FF; box-shadow:0 0 8px #40C4FF; animation-delay:1.2s; }}
+  @keyframes xmas-twinkle {{ from {{ opacity:1; }} to {{ opacity:0.35; }} }}
+
+  /* gently falling snowflakes inside the header */
+  .xmas-snow {{ position:absolute; inset:0; z-index:1; pointer-events:none; overflow:hidden; }}
+  .xmas-snow span {{
+    position:absolute; top:-20px; font-size:14px; opacity:0.95;
+    text-shadow:0 0 4px rgba(255,255,255,0.8);
+    animation:xmas-fall linear infinite;
+  }}
+  @keyframes xmas-fall {{
+    0%   {{ transform:translateY(0) rotate(0deg); }}
+    100% {{ transform:translateY(260px) rotate(180deg); }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    .xmas-snow span, .xmas-lights span {{ animation:none; }}
+    .xmas-snow span {{ display:none; }}
+  }}
+
+  .xmas-tag {{
+    display:inline-block; background:{XMAS_GOLD}; border-radius:20px;
+    padding:3px 12px; margin-bottom:10px;
+    font-size:0.72rem; font-weight:900; letter-spacing:0.1em; text-transform:uppercase;
+  }}
+  .ukids-hero .xmas-tag {{ color:#5A1010 !important; }}
+
+  .info-banner, .closed-banner {{
+    background:linear-gradient(135deg, {XMAS_GREEN} 0%, #2E9A62 100%);
+    border-left:6px solid {XMAS_GOLD};
+  }}
+
+  .ukids-card {{ border-top:4px solid {XMAS_GREEN}; }}
+  .ukids-card-purple {{ border-top-color:{XMAS_RED}; }}
+  .ukids-card-orange {{ border-top-color:{XMAS_GOLD}; }}
+
+  .kid-block  {{ background:#FFFFFF; border-color:#9FD0B2; }}
+  .child-block {{ background:#FFF3F3; border-color:#F3C4C4; }}
+
+  .stButton > button:hover {{ background:#17603C !important; }}
+</style>
+""", unsafe_allow_html=True)
+
+    snow_spans = "".join(
+        f'<span style="left:{left}%;animation-duration:{dur}s;animation-delay:{delay}s;font-size:{size}px">❄</span>'
+        for left, dur, delay, size in [
+            (6, 7, 0, 12), (15, 9, 2, 16), (27, 8, 4, 11), (38, 10, 1, 14), (49, 7.5, 3, 12),
+            (60, 9.5, 0.5, 17), (71, 8, 2.5, 12), (82, 10, 4.5, 15), (92, 7, 1.5, 11),
+        ]
+    )
+    lights = "<span></span>" * 18
+    st.markdown(f"""
+<div class="ukids-hero">
+  <div class="xmas-lights">{lights}</div>
+  <div class="xmas-snow">{snow_spans}</div>
+  <div class="ukids-hero-content">
+    <span class="xmas-tag">🎄 Christmas week 🎄</span>
+    <h1>uKids Christmas Availability</h1>
+    <p>Christmas morning and Sunday services — let us know which ones your children can serve at.</p>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+else:
+    st.markdown("""
 <div class="ukids-hero">
   <div class="ukids-hero-content">
     <h1>uKids Availability</h1>
@@ -261,6 +423,14 @@ st.markdown("""
   </div>
 </div>
 """, unsafe_allow_html=True)
+
+
+def celebrate():
+    """Snow in Christmas week, balloons the rest of the year."""
+    if IS_CHRISTMAS:
+        st.snow()
+    else:
+        st.balloons()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -504,48 +674,6 @@ def load_all_data(force: bool = False):
     st.session_state["sb_df"]       = sb
     st.session_state["data_loaded"] = True
     return True, ""
-
-
-# ─────────────────────────────────────────────────────────────
-# Time helpers
-# ─────────────────────────────────────────────────────────────
-def get_now_sast() -> datetime:
-    if ZoneInfo:
-        return datetime.now(ZoneInfo(TZ_NAME)).replace(tzinfo=None)
-    return datetime.utcnow() + timedelta(hours=2)
-
-
-def get_window():
-    now               = get_now_sast()
-    days_since_monday = now.weekday()
-    monday            = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_since_monday)
-    opening_dt        = monday.replace(hour=5,  minute=0, second=0, microsecond=0)
-    deadline_dt       = (monday + timedelta(days=6)).replace(hour=23, minute=0, second=0, microsecond=0)
-    sunday_dt         = monday + timedelta(days=6)
-    service_date_str  = sunday_dt.strftime("%Y-%m-%d")
-    is_open           = opening_dt <= now < deadline_dt
-    return is_open, service_date_str, opening_dt, deadline_dt, now
-
-
-def get_closed_info(now: datetime, opening_dt: datetime, deadline_dt: datetime):
-    """While the form is closed: (Sunday of the week that just closed, next opening, next deadline)."""
-    if now < opening_dt:
-        # Monday 00:00–05:00: last week's window closed last night; this week's opens today.
-        last_closed_sunday = opening_dt - timedelta(days=1)
-        next_open          = opening_dt
-    else:
-        # Sunday 23:00–24:00: this week's window just closed; next opens tomorrow.
-        last_closed_sunday = deadline_dt
-        next_open          = opening_dt + timedelta(days=7)
-    next_deadline = (next_open + timedelta(days=6)).replace(hour=23, minute=0, second=0, microsecond=0)
-    return last_closed_sunday.strftime("%Y-%m-%d"), next_open, next_deadline
-
-
-def format_time_remaining(delta_seconds: float) -> str:
-    secs = max(0, int(delta_seconds))
-    hrs  = secs // 3600
-    mins = (secs % 3600) // 60
-    return f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -909,7 +1037,7 @@ if is_open:
                                     f"Submitted. Availability saved for "
                                     f"{n} child{'ren' if n != 1 else ''}."
                                 )
-                                st.balloons()
+                                celebrate()
                             except Exception as e:
                                 st.error(f"Failed to save: {e}")
 
@@ -1059,7 +1187,7 @@ with st.expander("Open registration form", expanded=False):
                         f"**{', '.join(names_written)}** (Family Code {resolved_fam_code}). "
                         "They now appear in the availability form above."
                     )
-                    st.balloons()
+                    celebrate()
 
                 if skipped:
                     st.warning(
