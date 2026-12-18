@@ -4,8 +4,10 @@
 # Window:  Monday 05:00 SAST  →  Sunday 23:00 SAST
 # Target:  the services of that same week (normally Sunday Morning + Evening)
 #
-# Special weeks (e.g. Christmas) are configured in SPECIAL_WEEKS below: one
-# submission then covers every service listed for that week.
+# Christmas week (the Mon–Sun week containing 25 Dec) is automatic every year:
+# it adds a Christmas morning service on 25 Dec and switches on the Christmas
+# look. One submission covers all of that week's services. Other one-off weeks
+# can be set in SPECIAL_WEEKS below.
 #
 # Sheet tabs managed automatically:
 #   "uKids Kids SB"  — master child list
@@ -75,14 +77,15 @@ DEFAULT_SERVICES = [
     {"key": "Evening", "label": "Evening", "date": None},
 ]
 
-# Weeks with extra / different services, keyed by that week's Sunday.
-SPECIAL_WEEKS = {
-    "2026-12-27": [
-        {"key": "Christmas Morning", "label": "Christmas morning", "date": "2026-12-25"},
-        {"key": "Morning",           "label": "Sunday morning",    "date": None},
-        {"key": "Evening",           "label": "Sunday evening",    "date": None},
-    ],
-}
+# One-off weeks with extra / different services, keyed by that week's Sunday.
+# Christmas does NOT need an entry here — it is handled automatically every year.
+# An entry here overrides the automatic services for that week. Example:
+#   "2027-03-28": [
+#       {"key": "Good Friday", "label": "Good Friday", "date": "2027-03-26"},
+#       {"key": "Morning",     "label": "Easter Sunday morning", "date": None},
+#       {"key": "Evening",     "label": "Easter Sunday evening", "date": None},
+#   ],
+SPECIAL_WEEKS = {}
 
 TEAL   = "#5BC4C0"
 ORANGE = "#E8724A"
@@ -112,9 +115,85 @@ def short_day(date_str: str) -> str:
         return date_str
 
 
+def is_christmas_week(service_date_str: str) -> bool:
+    """True for the Monday–Sunday week that contains 25 December, every year.
+    That week's Sunday always falls between 25 and 31 December."""
+    try:
+        sunday = datetime.strptime(service_date_str, "%Y-%m-%d")
+    except Exception:
+        return False
+    return sunday.month == 12 and 25 <= sunday.day <= 31
+
+
+def christmas_services(service_date_str: str) -> list:
+    """Christmas week every year: Christmas morning on 25 Dec plus the Sunday
+    services. If 25 Dec is itself the Sunday, the Sunday services are the
+    Christmas services, so there is no separate extra one."""
+    year = service_date_str[:4]
+    if service_date_str == f"{year}-12-25":
+        return [
+            {"key": "Morning", "label": "Christmas Sunday morning", "date": None},
+            {"key": "Evening", "label": "Christmas Sunday evening", "date": None},
+        ]
+    return [
+        {"key": "Christmas Morning", "label": "Christmas morning", "date": f"{year}-12-25"},
+        {"key": "Morning",           "label": "Sunday morning",    "date": None},
+        {"key": "Evening",           "label": "Sunday evening",    "date": None},
+    ]
+
+
+def easter_sunday(year: int) -> datetime:
+    """Western (Gregorian) Easter Sunday for the given year."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return datetime(year, month, day + 1)
+
+
+def is_easter_week(service_date_str: str) -> bool:
+    """True for the Monday–Sunday week whose Sunday is Easter Sunday, every year."""
+    try:
+        sunday = datetime.strptime(service_date_str, "%Y-%m-%d")
+    except Exception:
+        return False
+    return sunday == easter_sunday(sunday.year)
+
+
+def easter_services(service_date_str: str) -> list:
+    """Easter week every year: Good Friday morning plus Easter Sunday morning and evening."""
+    good_friday = (datetime.strptime(service_date_str, "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
+    return [
+        {"key": "Good Friday Morning", "label": "Good Friday morning",   "date": good_friday},
+        {"key": "Morning",             "label": "Easter Sunday morning", "date": None},
+        {"key": "Evening",             "label": "Easter Sunday evening", "date": None},
+    ]
+
+
+def has_special_services(service_date_str: str) -> bool:
+    return (
+        service_date_str in SPECIAL_WEEKS
+        or is_christmas_week(service_date_str)
+        or is_easter_week(service_date_str)
+    )
+
+
 def services_for_week(service_date_str: str) -> list:
     """Services for the week whose Sunday is service_date_str, with real dates filled in."""
-    base = SPECIAL_WEEKS.get(service_date_str, DEFAULT_SERVICES)
+    if service_date_str in SPECIAL_WEEKS:
+        base = SPECIAL_WEEKS[service_date_str]
+    elif is_christmas_week(service_date_str):
+        base = christmas_services(service_date_str)
+    elif is_easter_week(service_date_str):
+        base = easter_services(service_date_str)
+    else:
+        base = DEFAULT_SERVICES
     out = []
     for s in base:
         out.append({
@@ -167,20 +246,29 @@ def format_time_remaining(delta_seconds: float) -> str:
     return f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
 
 
-# Weeks (keyed by Sunday) that get the Christmas look. Only while that week's
-# form is open — every other week uses the normal uKids colours.
-CHRISTMAS_THEME_WEEKS = {"2026-12-27"}
-
+# The Christmas and Easter looks show every year, only while that week's form
+# is open. Every other week uses the normal uKids colours.
 _theme_open, _theme_week, _, _, _ = get_window()
-IS_CHRISTMAS = _theme_open and _theme_week in CHRISTMAS_THEME_WEEKS
+IS_CHRISTMAS = _theme_open and is_christmas_week(_theme_week)
+IS_EASTER    = _theme_open and is_easter_week(_theme_week)
+
+# Header wording depends on whether that week has a separate Christmas-day
+# service (not the case when 25 Dec is itself the Sunday).
+HAS_XMAS_SERVICE = any(
+    s["key"] != "Morning" and s["key"] != "Evening" for s in services_for_week(_theme_week)
+)
 
 
 # ─────────────────────────────────────────────────────────────
 # Page config & CSS
 # ─────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="uKids Christmas Availability" if IS_CHRISTMAS else "uKids Availability",
-    page_icon="🎄" if IS_CHRISTMAS else None,
+    page_title=(
+        "uKids Christmas Availability" if IS_CHRISTMAS
+        else "uKids Easter Availability" if IS_EASTER
+        else "uKids Availability"
+    ),
+    page_icon="🎄" if IS_CHRISTMAS else "🌸" if IS_EASTER else None,
     layout="centered",
 )
 
@@ -307,7 +395,7 @@ st.markdown(f"""
 </style>
 """, unsafe_allow_html=True)
 
-# ── Christmas look (only while a CHRISTMAS_THEME_WEEKS form is open) ──
+# ── Christmas look (every year, only while the Christmas-week form is open) ──
 XMAS_RED   = "#C62828"
 XMAS_GREEN = "#1E7A4C"
 XMAS_GOLD  = "#E8B923"
@@ -409,7 +497,123 @@ if IS_CHRISTMAS:
   <div class="ukids-hero-content">
     <span class="xmas-tag">🎄 Christmas week 🎄</span>
     <h1>uKids Christmas Availability</h1>
-    <p>Christmas morning and Sunday services — let us know which ones your children can serve at.</p>
+    <p>{"Christmas morning and Sunday services — let us know which ones your children can serve at."
+        if HAS_XMAS_SERVICE else
+        "Let us know which Christmas Sunday services your children can serve at."}</p>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+elif IS_EASTER:
+    EASTER_PURPLE = "#6B3FA0"
+    EASTER_ROSE   = "#C2577A"
+    EASTER_GOLD   = "#F2C14E"
+    EASTER_GREEN  = "#5FA777"
+    st.markdown(f"""
+<style>
+  :root {{
+    --teal:{EASTER_PURPLE}; --orange:{EASTER_ROSE}; --purple:{EASTER_PURPLE};
+    --yellow:{EASTER_GOLD}; --cream:#F4EEFA;
+  }}
+  /* soft lilac page with little pastel spring dots (replaces the beige) */
+  .stApp {{
+    background-color:#F4EEFA;
+    background-image:
+      radial-gradient(#F7C6D9 2px, transparent 2.4px),
+      radial-gradient(#FBE3A6 1.8px, transparent 2.2px),
+      radial-gradient(#C9E8D2 1.6px, transparent 2px);
+    background-size:44px 44px, 44px 44px, 44px 44px;
+    background-position:0 0, 22px 15px, 11px 30px;
+  }}
+  header[data-testid="stHeader"] {{ background:#F4EEFA; }}
+
+  /* sunrise header */
+  .ukids-hero {{
+    background:linear-gradient(180deg, #3E2A6E 0%, {EASTER_PURPLE} 45%, {EASTER_ROSE} 100%);
+    border-bottom:6px solid {EASTER_GOLD};
+    padding-top:40px; padding-bottom:40px;
+  }}
+  .ukids-hero::before {{ background:#F7C6D9; opacity:0.18; }}
+  .ukids-hero::after  {{ background:{EASTER_GREEN}; opacity:0.25; }}
+
+  /* the rising sun with slowly turning rays, behind the text */
+  .easter-sun {{
+    position:absolute; left:50%; bottom:-150px; width:300px; height:300px;
+    margin-left:-150px; border-radius:50%; z-index:1; pointer-events:none;
+    background:radial-gradient(circle, rgba(255,226,140,0.95) 0%, rgba(242,193,78,0.75) 32%,
+                               rgba(242,193,78,0.25) 52%, transparent 70%);
+  }}
+  .easter-rays {{
+    position:absolute; left:50%; bottom:-330px; width:660px; height:660px;
+    margin-left:-330px; border-radius:50%; z-index:1; pointer-events:none;
+    background:repeating-conic-gradient(rgba(255,236,170,0.16) 0deg 7deg, transparent 7deg 20deg);
+    -webkit-mask-image:radial-gradient(circle, #000 25%, transparent 70%);
+            mask-image:radial-gradient(circle, #000 25%, transparent 70%);
+    animation:easter-turn 60s linear infinite;
+  }}
+  @keyframes easter-turn {{ to {{ transform:rotate(360deg); }} }}
+
+  /* blossoms drifting down */
+  .easter-petals {{ position:absolute; inset:0; z-index:1; pointer-events:none; overflow:hidden; }}
+  .easter-petals span {{
+    position:absolute; top:-24px; opacity:0.9;
+    animation:easter-drift linear infinite;
+  }}
+  @keyframes easter-drift {{
+    0%   {{ transform:translate(0, 0) rotate(0deg); }}
+    50%  {{ transform:translate(18px, 140px) rotate(120deg); }}
+    100% {{ transform:translate(-6px, 290px) rotate(240deg); }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    .easter-rays {{ animation:none; }}
+    .easter-petals span {{ display:none; }}
+  }}
+
+  .ukids-hero h1, .ukids-hero p {{ text-shadow:0 2px 10px rgba(40,10,60,0.45); }}
+  .easter-cross {{ font-size:1.6rem; line-height:1; margin-bottom:6px; }}
+  .ukids-hero .easter-cross {{ color:#FFE9A8 !important; text-shadow:0 0 14px rgba(255,220,120,0.9); }}
+
+  .easter-tag {{
+    display:inline-block; background:{EASTER_GOLD}; border-radius:20px;
+    padding:3px 12px; margin-bottom:10px;
+    font-size:0.72rem; font-weight:900; letter-spacing:0.1em; text-transform:uppercase;
+  }}
+  .ukids-hero .easter-tag {{ color:#4A2C6E !important; }}
+
+  .info-banner, .closed-banner {{
+    background:linear-gradient(135deg, {EASTER_PURPLE} 0%, #9B6FC6 100%);
+    border-left:6px solid {EASTER_GOLD};
+  }}
+
+  .ukids-card {{ border-top:4px solid {EASTER_PURPLE}; }}
+  .ukids-card-purple {{ border-top-color:{EASTER_ROSE}; }}
+  .ukids-card-orange {{ border-top-color:{EASTER_GOLD}; }}
+
+  .kid-block  {{ background:#FFFFFF; border-color:#D9C6EE; }}
+  .child-block {{ background:#FFF4F8; border-color:#F3C9DA; }}
+  .section-pill {{ background:{EASTER_GOLD}; }}
+
+  .stButton > button:hover {{ background:#55307F !important; }}
+</style>
+""", unsafe_allow_html=True)
+
+    petal_spans = "".join(
+        f'<span style="left:{left}%;animation-duration:{dur}s;animation-delay:{delay}s;font-size:{size}px">{ch}</span>'
+        for left, dur, delay, size, ch in [
+            (5, 11, 0, 14, "🌸"), (17, 13, 3, 12, "🌼"), (29, 12, 6, 13, "🌸"),
+            (70, 12.5, 1, 14, "🌸"), (81, 11, 4, 12, "🌼"), (93, 13.5, 2, 13, "🌸"),
+        ]
+    )
+    st.markdown(f"""
+<div class="ukids-hero">
+  <div class="easter-rays"></div>
+  <div class="easter-sun"></div>
+  <div class="easter-petals">{petal_spans}</div>
+  <div class="ukids-hero-content">
+    <div class="easter-cross">✝</div>
+    <span class="easter-tag">Easter weekend</span>
+    <h1>uKids Easter Availability</h1>
+    <p>Good Friday and Easter Sunday services — let us know which ones your children can serve at.</p>
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -425,10 +629,121 @@ else:
 """, unsafe_allow_html=True)
 
 
+PILE_COLOURS = {
+    # Christmas baubles: (main colour, darker edge)
+    "bauble": [("#D62839", "#8E1020"), ("#E8B923", "#9C7300"), ("#1E7A4C", "#0F4A2C"),
+               ("#C9D3DD", "#7D8A97"), ("#2F6FD6", "#173F85"), ("#B5179E", "#6A0C5C")],
+    # Easter eggs: (main colour, stripe / dot colour)
+    "egg":    [("#F7B2CC", "#FFFFFF"), ("#B9E4C9", "#FFFFFF"), ("#FBE3A6", "#F29CB9"),
+               ("#CDB8F0", "#FFF3B0"), ("#A8D8F0", "#FFFFFF"), ("#FFC9A8", "#B9E4C9")],
+}
+
+
+def show_pile(kind: str):
+    """Baubles or eggs fall from the top of the screen and pile up at the
+    bottom, then fade away after a few seconds. Pure CSS (no scripts)."""
+    rng     = random.Random()
+    colours = PILE_COLOURS[kind]
+    rows    = [13, 11, 9, 7, 5, 3]          # widest row at the bottom → a mound
+    items   = []
+    for r, count in enumerate(rows):
+        for i in range(count):
+            main, accent = rng.choice(colours)
+            offset = (i - (count - 1) / 2) * 7.2 + rng.uniform(-1.2, 1.2)    # vw from centre
+            delay  = r * 0.35 + rng.uniform(0, 0.6)
+            rot    = rng.uniform(-25, 25) if kind == "bauble" else rng.uniform(-35, 35)
+            style  = (
+                f"left:calc(50% + {offset:.2f}vw);"
+                f"bottom:calc({r} * var(--pile-row) + {rng.uniform(-3, 3):.1f}px);"
+                f"--main:{main};--accent:{accent};--rot:{rot:.0f}deg;"
+                f"animation-delay:{delay:.2f}s;"
+            )
+            if kind == "egg":
+                pattern = rng.choice(["stripes", "dots", "zigzag"])
+                items.append(f'<i class="pile-egg {pattern}" style="{style}"></i>')
+            else:
+                items.append(f'<i class="pile-bauble" style="{style}"></i>')
+
+    st.markdown(f"""
+<style>
+  .pile-overlay {{
+    position:fixed; inset:0; z-index:100000; pointer-events:none; overflow:hidden;
+    --pile-size:clamp(30px, 6.4vw, 54px);
+    --pile-row:calc(var(--pile-size) * 0.78);
+    animation:pile-fade 1.2s ease 7s forwards;
+  }}
+  @keyframes pile-fade {{ to {{ opacity:0; visibility:hidden; }} }}
+  .pile-overlay i {{
+    position:absolute; display:block; margin-left:calc(var(--pile-size) / -2);
+    transform:translateY(-120vh);
+    animation:pile-fall 1.3s cubic-bezier(.45,.05,.55,.95) forwards;
+  }}
+  @keyframes pile-fall {{
+    0%   {{ transform:translateY(-120vh) rotate(0deg); }}
+    68%  {{ transform:translateY(0) rotate(var(--rot)); }}
+    80%  {{ transform:translateY(-16px) rotate(var(--rot)); }}
+    90%  {{ transform:translateY(0) rotate(var(--rot)); }}
+    95%  {{ transform:translateY(-4px) rotate(var(--rot)); }}
+    100% {{ transform:translateY(0) rotate(var(--rot)); }}
+  }}
+
+  /* Christmas bauble: shiny ball with a gold cap */
+  .pile-bauble {{
+    width:var(--pile-size); height:var(--pile-size); border-radius:50%;
+    background:
+      radial-gradient(circle at 32% 28%, rgba(255,255,255,0.95) 0 9%, rgba(255,255,255,0) 22%),
+      radial-gradient(circle at 50% 50%, var(--main) 0 55%, var(--accent) 100%);
+    box-shadow:inset 0 -4px 8px rgba(0,0,0,0.25), 0 3px 6px rgba(0,0,0,0.25);
+  }}
+  .pile-bauble::before {{
+    content:''; position:absolute; left:50%; top:-14%; width:28%; height:18%;
+    transform:translateX(-50%); border-radius:3px 3px 1px 1px;
+    background:linear-gradient(90deg, #A67C00, #F5D76E, #A67C00);
+  }}
+  .pile-bauble::after {{
+    content:''; position:absolute; left:50%; top:-26%; width:16%; height:16%;
+    transform:translateX(-50%); border-radius:50%; border:2px solid #C9A227;
+  }}
+
+  /* Easter egg: pastel egg shape with stripes, dots or zigzags */
+  .pile-egg {{
+    width:calc(var(--pile-size) * 0.8); height:var(--pile-size);
+    margin-left:calc(var(--pile-size) * -0.4);
+    border-radius:50% 50% 50% 50% / 60% 60% 40% 40%;
+    background-color:var(--main);
+    box-shadow:inset -5px -6px 10px rgba(0,0,0,0.12), inset 4px 4px 8px rgba(255,255,255,0.6),
+               0 3px 6px rgba(0,0,0,0.18);
+  }}
+  .pile-egg.stripes {{
+    background-image:linear-gradient(180deg, transparent 0 30%, var(--accent) 30% 40%,
+                                     transparent 40% 58%, var(--accent) 58% 68%, transparent 68%);
+  }}
+  .pile-egg.dots {{
+    background-image:radial-gradient(var(--accent) 0 18%, transparent 20%);
+    background-size:34% 26%;
+  }}
+  .pile-egg.zigzag {{
+    background-image:
+      linear-gradient(135deg, transparent 0 45%, var(--accent) 45% 55%, transparent 55%),
+      linear-gradient(225deg, transparent 0 45%, var(--accent) 45% 55%, transparent 55%);
+    background-size:30% 30%; background-repeat:repeat-x; background-position:0 50%, 0 50%;
+  }}
+
+  @media (prefers-reduced-motion: reduce) {{
+    .pile-overlay i {{ animation:none; transform:rotate(var(--rot)); }}
+  }}
+</style>
+<div class="pile-overlay">{''.join(items)}</div>
+""", unsafe_allow_html=True)
+
+
 def celebrate():
-    """Snow in Christmas week, balloons the rest of the year."""
+    """After a submission: baubles piling up in Christmas week, Easter eggs in
+    Easter week, balloons the rest of the year."""
     if IS_CHRISTMAS:
-        st.snow()
+        show_pile("bauble")
+    elif IS_EASTER:
+        show_pile("egg")
     else:
         st.balloons()
 
@@ -848,7 +1163,7 @@ remaining_seconds = (deadline_dt - now_sast).total_seconds() if is_open else 0
 if is_open:
     week_services = services_for_week(service_date_key)
     service_keys  = [s["key"] for s in week_services]
-    is_special    = service_date_key in SPECIAL_WEEKS
+    is_special    = has_special_services(service_date_key)
 
     if is_special:
         services_html = "<br>".join(
